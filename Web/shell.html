@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SameBoy</title>
+<style>
+html,
+body {
+    margin: 0;
+    height: 100%;
+    background: #000;
+}
+body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+canvas {
+    /* Find a better way to handle it, good enough */
+    width: min(100vw, calc(100vh * 160 / 144));
+    image-rendering: pixelated;
+}
+</style>
+</head>
+<body>
+<canvas id="screen" width="160" height="144"></canvas>
+<script>
+// TODO: Minify
+(() => {
+    const WIDTH = 160;
+    const HEIGHT = 144;
+    const MAX_CATCH_UP_MS = 100;
+    const AUDIO_LATENCY = 0.05;
+    const MAX_AUDIO_AHEAD = 0.2;
+
+    const context = document.getElementById('screen').getContext('2d');
+    const image = new ImageData(WIDTH, HEIGHT);
+    const audio = new AudioContext();
+    const pressed = new Set();
+
+    let audioTime = 0;
+    let lastTime = 0;
+    let debt = 0;
+
+    // See GB_key_mask_t
+    const RIGHT = 1, LEFT = 2, UP = 4, DOWN = 8, A = 16, B = 32, SELECT = 64, START = 128;
+    const KEYS = {
+        arrowright: RIGHT, d: RIGHT,
+        arrowleft: LEFT, a: LEFT, q: LEFT,
+        arrowup: UP, w: UP, z: UP,
+        arrowdown: DOWN, s: DOWN,
+        l: A,
+        m: B,
+        v: SELECT, x: SELECT,
+        b: START, c: START,
+    };
+
+    function onKey(event) {
+        const key = KEYS[event.key.toLowerCase()];
+        const isShortcut = event.ctrlKey || event.metaKey || event.altKey;
+        if (key === undefined) {
+            return;
+        }
+        if (event.type === 'keydown' && isShortcut) {
+            return;
+        }
+
+        event.preventDefault();
+        audio.resume();
+
+        if (event.type === 'keydown') {
+            pressed.add(key);
+        } else {
+            pressed.delete(key);
+        }
+
+        sendKeys();
+    }
+
+    function sendKeys() {
+        let mask = 0;
+
+        for (const key of pressed) {
+            mask += key;
+        }
+        Module._gb_keys(mask);
+    }
+
+    function releaseKeys() {
+        pressed.clear();
+        sendKeys();
+    }
+
+    function playSamples() {
+        const count = Module._gb_sample_count();
+        const now = audio.currentTime;
+
+        if (count === 0) {
+            return;
+        }
+
+        if (audioTime < now) {
+            audioTime = now + AUDIO_LATENCY;
+        } else if (audioTime > now + MAX_AUDIO_AHEAD) {
+            return;
+        }
+
+        const start = Module._gb_samples() >> 1;
+        const input = Module.HEAP16.subarray(start, start + count * 2);
+        const buffer = audio.createBuffer(2, count, audio.sampleRate);
+        const left = buffer.getChannelData(0);
+        const right = buffer.getChannelData(1);
+
+        for (let i = 0; i < count; i++) {
+            left[i] = input[i * 2] / 32768;
+            right[i] = input[i * 2 + 1] / 32768;
+        }
+
+        const source = audio.createBufferSource();
+
+        source.buffer = buffer;
+        source.connect(audio.destination);
+        source.start(audioTime);
+
+        audioTime += count / audio.sampleRate;
+    }
+
+    function draw() {
+        const start = Module._gb_pixels();
+        image.data.set(Module.HEAPU8.subarray(start, start + WIDTH * HEIGHT * 4));
+        context.putImageData(image, 0, 0);
+    }
+
+    function tick(now) {
+        let ran = false;
+
+        debt += Math.min(now - lastTime, MAX_CATCH_UP_MS);
+        lastTime = now;
+        while (debt > 0) {
+            debt -= Module._gb_frame();
+            playSamples();
+            ran = true;
+        }
+
+        if (ran) {
+            draw();
+        }
+        requestAnimationFrame(tick);
+    }
+
+    globalThis.Module = {
+        onRuntimeInitialized() {
+            Module._gb_start(audio.sampleRate);
+            addEventListener('pointerdown', () => audio.resume());
+            addEventListener('keydown', onKey);
+            addEventListener('keyup', onKey);
+            addEventListener('blur', releaseKeys);
+            lastTime = performance.now();
+            requestAnimationFrame(tick);
+        },
+    };
+})();
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>
